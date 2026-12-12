@@ -1,24 +1,89 @@
-const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
 
-const dbPath = process.env.DB_PATH || './data/bytecode.db';
-const dbDir = path.dirname(dbPath);
+let Database = null;
+let database = null;
+let loadError = null;
+let lastDbPath = null;
 
-// Ensure data directory exists
-if (!fs.existsSync(dbDir)) {
-  fs.mkdirSync(dbDir, { recursive: true });
+/**
+ * Load better-sqlite3 without killing the process when its native binary is missing
+ * or does not match the running Node ABI (e.g. node-v137 = Node 24).
+ * Fix: npm rebuild better-sqlite3  ->  docs/troubleshooting-native-modules.md
+ */
+function loadDriver() {
+  if (Database || loadError) return;
+  try {
+    Database = require('better-sqlite3');
+  } catch (err) {
+    loadError = err;
+    console.error([
+      '',
+      '  ============================================================',
+      '   better-sqlite3 konnte nicht geladen werden',
+      '  ============================================================',
+      `   Node ${process.version} (ABI ${process.versions.modules}) - ${process.platform}/${process.arch}`,
+      '',
+      '   Die native Binary fehlt oder passt nicht zur Node-Version.',
+      '   Fix (im Ordner dieser Installation bzw. des Projekts):',
+      '',
+      '       npm rebuild better-sqlite3',
+      '',
+      '   Danach den Server neu starten.',
+      '   Details: docs/troubleshooting-native-modules.md',
+      ''
+    ].join('\n'));
+  }
 }
 
-const db = new Database(dbPath);
+/**
+ * Open the database. Throws a readable error instead of a raw bindings stack trace.
+ */
+function openDatabase() {
+  loadDriver();
+  if (loadError) {
+    const e = new Error(
+      `better-sqlite3 native binding for ${process.platform}/${process.arch} on Node ${process.version} ` +
+      `(ABI ${process.versions.modules}) could not be loaded. Run "npm rebuild better-sqlite3" and restart. ` +
+      `Original error: ${loadError.message}`
+    );
+    e.cause = loadError;
+    e.code = 'SQLITE_BINDING_MISSING';
+    throw e;
+  }
+  if (database) return database;
 
-// Enable WAL mode for better performance
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+  const dbPath = path.resolve(process.env.DB_PATH || './data/bytecode.db');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
-// Initialize schema
+  database = new Database(dbPath);
+  database.pragma('journal_mode = WAL');
+  database.pragma('foreign_keys = ON');
+  lastDbPath = dbPath;
+  console.log(`[DB] Opened ${dbPath}`);
+
+  return database;
+}
+
+/**
+ * Lazy proxy: the native addon loads on the first query, not on require(),
+ * so a missing/mismatched binary no longer aborts the whole process immediately.
+ */
+const db = new Proxy({}, {
+  get(_target, prop) {
+    const real = openDatabase();
+    const value = real[prop];
+    return typeof value === 'function' ? value.bind(real) : value;
+  },
+  has(_target, prop) {
+    return prop in openDatabase();
+  }
+});
+
 function initializeDatabase() {
-  db.exec(`
+  const conn = openDatabase();
+
+  conn.exec(`
     CREATE TABLE IF NOT EXISTS agents (
       id TEXT PRIMARY KEY,
       hostname TEXT,
@@ -70,14 +135,25 @@ function initializeDatabase() {
   `);
 
   // Auto-migrate: add columns that may be missing from older databases
-  const agentCols = db.prepare('PRAGMA table_info(agents)').all().map(c => c.name);
-  if (!agentCols.includes('server_pool')) {
-    db.prepare('ALTER TABLE agents ADD COLUMN server_pool TEXT DEFAULT "[]"').run();
-    console.log('[DB] Migration: added server_pool column to agents');
+  const agentCols = conn.prepare('PRAGMA table_info(agents)').all().map(c => c.name);
+  const migrations = [
+    ['server_pool', 'ALTER TABLE agents ADD COLUMN server_pool TEXT DEFAULT "[]"'],
+    ['internal_ip', 'ALTER TABLE agents ADD COLUMN internal_ip TEXT'],
+    ['external_ip', 'ALTER TABLE agents ADD COLUMN external_ip TEXT'],
+    ['metadata', 'ALTER TABLE agents ADD COLUMN metadata TEXT DEFAULT "{}"'],
+    ['beacon_interval', 'ALTER TABLE agents ADD COLUMN beacon_interval INTEGER DEFAULT 30'],
+    ['status', 'ALTER TABLE agents ADD COLUMN status TEXT DEFAULT "active"']
+  ];
+
+  for (const [column, sql] of migrations) {
+    if (!agentCols.includes(column)) {
+      conn.prepare(sql).run();
+      console.log(`[DB] Migration: added ${column} column to agents`);
+    }
   }
 
   // Seed default admin if no operators exist
-  const count = db.prepare('SELECT COUNT(*) as count FROM operators').get().count;
+  const count = conn.prepare('SELECT COUNT(*) as count FROM operators').get().count;
   if (count === 0) {
     const bcrypt = require('bcryptjs');
     const { v4: uuidv4 } = require('uuid');
@@ -86,13 +162,26 @@ function initializeDatabase() {
     const passwordHash = bcrypt.hashSync(password, 10);
     const id = uuidv4();
 
-    db.prepare('INSERT INTO operators (id, username, password_hash) VALUES (?, ?, ?)')
+    conn.prepare('INSERT INTO operators (id, username, password_hash) VALUES (?, ?, ?)')
       .run(id, username, passwordHash);
-    
+
     console.log('[DB] Seeded default operator: admin / bytecode');
   }
 
   console.log('[DB] Database initialized successfully');
 }
 
-module.exports = { db, initializeDatabase };
+function getDbPath() {
+  return lastDbPath || path.resolve(process.env.DB_PATH || './data/bytecode.db');
+}
+
+function isDriverAvailable() {
+  loadDriver();
+  return !loadError;
+}
+
+function driverErrorMessage() {
+  return loadError ? loadError.message : null;
+}
+
+module.exports = { db, initializeDatabase, openDatabase, getDbPath, isDriverAvailable, driverErrorMessage };
